@@ -133,7 +133,7 @@ def earnapp_ip_status(ip: str, endpoint_template: str, timeout: int) -> tuple[st
         return "UNKNOWN", f"EarnApp lookup unavailable: {type(exc).__name__}"
 
 
-def proxy_tcp_ping(item: ProxyItem, timeout: int) -> tuple[str, float | None]:
+def proxy_tcp_ping(item: ProxyItem, timeout: int):
     """Measure TCP connect latency to proxy host:port, not ICMP ping."""
     parsed = urllib.parse.urlsplit(item.url)
     started = time.monotonic()
