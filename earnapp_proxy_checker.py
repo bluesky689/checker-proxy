@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""
+EarnApp Proxy Checker Desktop v1.1
+- Python 3.9+; standard library only (tkinter is included with most Python builds).
+- Checks proxy connectivity and obtains the proxy exit IP via api.ipify.org.
+- Optional EarnApp IP lookup endpoint; if the endpoint is unavailable or its
+  response cannot be interpreted, the EarnApp status is UNKNOWN.
+- Proxy credentials are masked in the UI and CSV exports.
+- No proxy list or credentials are uploaded to any private/third-party service.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import queue
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from tkinter import (
+    Tk, Toplevel, StringVar, IntVar, BooleanVar, END, filedialog, messagebox,
+)
+from tkinter import ttk
+
+
+APP_TITLE = "EarnApp Proxy Checker"
+VERSION = "1.1"
+IPIFY_URL = "https://api.ipify.org?format=json"
+DEFAULT_EARNAPP_URL = "https://earnapp.com/api/v2/network/availability?ip={ip}"
+
+
+@dataclass
+class ProxyItem:
+    raw: str
+    url: str
+    display: str
+
+
+def parse_proxy(line: str) -> ProxyItem:
+    value = line.strip()
+    if not value or value.startswith("#"):
+        raise ValueError("empty")
+    if "://" not in value:
+        # Accept host:port and host:port:username:password.
+        parts = value.split(":")
+        if len(parts) == 2:
+            host, port = parts
+            value = f"http://{host}:{port}"
+        elif len(parts) >= 4:
+            host, port = parts[0], parts[1]
+            username = ":".join(parts[2:-1])
+            password = parts[-1]
+            value = "http://" + urllib.parse.quote(username, safe="") + ":" + urllib.parse.quote(password, safe="") + f"@{host}:{port}"
+        else:
+            raise ValueError("Use scheme://user:pass@host:port or host:port[:user:pass]")
+    parsed = urllib.parse.urlsplit(value)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Only HTTP and HTTPS proxy schemes are supported")
+    if not parsed.hostname or not parsed.port:
+        raise ValueError("Proxy host/port is invalid")
+    # Validate the port access above and normalize scheme.
+    safe_host = parsed.hostname
+    if ":" in safe_host and not safe_host.startswith("["):
+        safe_host = f"[{safe_host}]"
+    auth = ""
+    if parsed.username is not None:
+        auth = urllib.parse.quote(urllib.parse.unquote(parsed.username), safe="") + ":"
+        auth += urllib.parse.quote(urllib.parse.unquote(parsed.password or ""), safe="") + "@"
+    normalized = f"{scheme}://{auth}{safe_host}:{parsed.port}"
+    masked = f"{scheme}://"
+    if parsed.username is not None:
+        masked += "***:***@"
+    masked += f"{safe_host}:{parsed.port}"
+    return ProxyItem(raw=line.strip(), url=normalized, display=masked)
+
+
+def request_through_proxy(url: str, proxy_url: str, timeout: int) -> bytes:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "EarnAppProxyChecker/1.1", "Accept": "application/json,text/plain,*/*"},
+    )
+    with opener.open(req, timeout=timeout) as response:
+        return response.read(1024 * 128)
+
+
+def get_exit_ip(proxy_url: str, timeout: int) -> str:
+    data = request_through_proxy(IPIFY_URL, proxy_url, timeout)
+    parsed = json.loads(data.decode("utf-8", "replace"))
+    ip = str(parsed.get("ip", "")).strip()
+    if not ip:
+        raise RuntimeError("ipify did not return an IP address")
+    return ip
+
+
+def earnapp_ip_status(ip: str, endpoint_template: str, timeout: int) -> tuple[str, str]:
+    if not endpoint_template.strip():
+        return "UNKNOWN", "EarnApp endpoint not configured"
+    url = endpoint_template.strip().replace("{ip}", urllib.parse.quote(ip, safe=""))
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "EarnAppProxyChecker/1.1", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            body = response.read(256 * 1024).decode("utf-8", "replace")
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return "UNKNOWN", "Unrecognized EarnApp response"
+        # Interpret only explicit, unambiguous status fields. Do not guess.
+        flat = json.dumps(payload, ensure_ascii=False).lower()
+        for key in ("flagged", "blocked", "blacklisted", "banned", "abuse"):
+            if isinstance(payload, dict) and payload.get(key) is True:
+                return "FLAGGED", f"API field {key}=true"
+        if isinstance(payload, dict):
+            status = str(payload.get("status", payload.get("result", ""))).lower()
+            if status in ("flagged", "blocked", "blacklisted", "banned", "abuse"):
+                return "FLAGGED", f"API status: {status}"
+            if status in ("clean", "ok", "allowed", "available", "good"):
+                return "CLEAN", f"API status: {status}"
+        return "UNKNOWN", "API response has no recognized status"
+    except Exception as exc:
+        return "UNKNOWN", f"EarnApp lookup unavailable: {type(exc).__name__}"
+
+
+def check_one(item: ProxyItem, timeout: int, endpoint: str) -> dict:
+    started = time.monotonic()
+    try:
+        ip = get_exit_ip(item.url, timeout)
+        status, detail = earnapp_ip_status(ip, endpoint, timeout)
+        return {
+            "proxy": item.display,
+            "exit_ip": ip,
+            "connectivity": "OK",
+            "earnapp_status": status,
+            "detail": detail,
+            "elapsed_s": round(time.monotonic() - started, 2),
+        }
+    except Exception as exc:
+        return {
+            "proxy": item.display,
+            "exit_ip": "",
+            "connectivity": "FAILED",
+            "earnapp_status": "UNKNOWN",
+            "detail": f"{type(exc).__name__}: {str(exc)[:180]}",
+            "elapsed_s": round(time.monotonic() - started, 2),
+        }
+
+
+class App:
+    def __init__(self, root: Tk):
+        self.root = root
+        root.title(f"{APP_TITLE} v{VERSION}")
+        root.geometry("1050x650")
+        root.minsize(820, 500)
+        self.events: queue.Queue = queue.Queue()
+        self.results: list[dict] = []
+        self.items: list[ProxyItem] = []
+        self.running = False
+        self.stop_event = threading.Event()
+
+        self.timeout = IntVar(value=12)
+        self.workers = IntVar(value=30)
+        self.endpoint = StringVar(value=DEFAULT_EARNAPP_URL)
+        self.status = StringVar(value="Ready")
+        self._build()
+        self.root.after(120, self._poll)
+
+    def _build(self):
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        top = ttk.Frame(outer)
+        top.pack(fill="x")
+        ttk.Label(top, text="EarnApp Proxy Checker", font=("Segoe UI", 16, "bold")).pack(side="left")
+        ttk.Label(top, text=f"v{VERSION}  |  HTTP / HTTPS  |  No pip required").pack(side="right")
+
+        controls = ttk.LabelFrame(outer, text="Settings", padding=8)
+        controls.pack(fill="x", pady=(10, 8))
+        ttk.Label(controls, text="Timeout (s)").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(controls, from_=3, to=120, width=6, textvariable=self.timeout).grid(row=0, column=1, padx=(5, 15))
+        ttk.Label(controls, text="Threads").grid(row=0, column=2, sticky="w")
+        ttk.Spinbox(controls, from_=1, to=200, width=6, textvariable=self.workers).grid(row=0, column=3, padx=(5, 15))
+        ttk.Label(controls, text="EarnApp IP endpoint").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(controls, textvariable=self.endpoint).grid(row=1, column=1, columnspan=5, sticky="ew", pady=(8, 0))
+        controls.columnconfigure(5, weight=1)
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(actions, text="Load TXT", command=self.load_file).pack(side="left")
+        ttk.Button(actions, text="Paste list", command=self.paste_dialog).pack(side="left", padx=5)
+        self.start_btn = ttk.Button(actions, text="Start check", command=self.start)
+        self.start_btn.pack(side="left", padx=5)
+        self.stop_btn = ttk.Button(actions, text="Stop", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left")
+        ttk.Button(actions, text="Export CSV (masked)", command=self.export_csv).pack(side="right")
+        ttk.Button(actions, text="Export TXT (credentials)", command=self.export_txt).pack(side="right", padx=5)
+
+        cols = ("proxy", "exit_ip", "connectivity", "earnapp_status", "detail", "elapsed_s")
+        self.tree = ttk.Treeview(outer, columns=cols, show="headings", height=18)
+        headings = {
+            "proxy": ("Proxy (credentials masked)", 260),
+            "exit_ip": ("Exit IP", 130),
+            "connectivity": ("Connection", 95),
+            "earnapp_status": ("EarnApp", 100),
+            "detail": ("Details", 300),
+            "elapsed_s": ("Seconds", 75),
+        }
+        for col, (label, width) in headings.items():
+            self.tree.heading(col, text=label)
+            self.tree.column(col, width=width, minwidth=65, stretch=(col == "detail"))
+        self.tree.pack(fill="both", expand=True)
+        self.tree.tag_configure("CLEAN", foreground="#16803c")
+        self.tree.tag_configure("FLAGGED", foreground="#c62828")
+        self.tree.tag_configure("UNKNOWN", foreground="#9a6700")
+
+        bottom = ttk.Frame(outer)
+        bottom.pack(fill="x", pady=(8, 0))
+        ttk.Label(bottom, textvariable=self.status).pack(side="left")
+        ttk.Label(
+            bottom,
+            text="Privacy: credentials are masked in the UI/CSV; only proxy requests and the exit IP lookup are made.",
+        ).pack(side="right")
+
+    def load_file(self):
+        path = filedialog.askopenfilename(filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                lines = f.readlines()
+            self.set_items(lines)
+        except OSError as exc:
+            messagebox.showerror("Open failed", str(exc))
+
+    def paste_dialog(self):
+        win = Toplevel(self.root)
+        win.title("Paste proxy list")
+        win.geometry("650x420")
+        ttk.Label(win, text="One proxy per line. Supported: http://user:pass@host:port or host:port:user:pass").pack(anchor="w", padx=10, pady=8)
+        from tkinter import Text
+        box = Text(win, wrap="none")
+        box.pack(fill="both", expand=True, padx=10, pady=5)
+        def apply():
+            self.set_items(box.get("1.0", END).splitlines())
+            win.destroy()
+        ttk.Button(win, text="Use list", command=apply).pack(pady=8)
+
+    def set_items(self, lines):
+        items, errors = [], []
+        seen = set()
+        for number, line in enumerate(lines, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            try:
+                item = parse_proxy(line)
+                if item.url not in seen:
+                    items.append(item)
+                    seen.add(item.url)
+            except Exception as exc:
+                errors.append(f"Line {number}: {exc}")
+        self.items = items
+        self.results = []
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        self.status.set(f"Loaded {len(items)} proxies; skipped {len(errors)} invalid/duplicate lines.")
+        if errors:
+            messagebox.showwarning("Some lines were skipped", "\n".join(errors[:12]))
+
+    def start(self):
+        if self.running:
+            return
+        if not self.items:
+            messagebox.showinfo("No proxies", "Load a TXT file or paste a proxy list first.")
+            return
+        try:
+            timeout = max(3, min(120, int(self.timeout.get())))
+            workers = max(1, min(200, int(self.workers.get())))
+        except Exception:
+            messagebox.showerror("Invalid settings", "Timeout and threads must be whole numbers.")
+            return
+        self.running = True
+        self.stop_event.clear()
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.status.set(f"Checking {len(self.items)} proxies...")
+        threading.Thread(target=self._run_checks, args=(timeout, workers, self.endpoint.get()), daemon=True).start()
+
+    def _run_checks(self, timeout, workers, endpoint):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(check_one, item, timeout, endpoint): item for item in self.items}
+            for future in as_completed(futures):
+                if self.stop_event.is_set():
+                    for f in futures:
+                        f.cancel()
+                    break
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    item = futures[future]
+                    result = {"proxy": item.display, "exit_ip": "", "connectivity": "FAILED",
+                              "earnapp_status": "UNKNOWN", "detail": str(exc), "elapsed_s": 0}
+                self.events.put(("result", result))
+                done += 1
+                self.events.put(("progress", done, len(self.items)))
+        self.events.put(("finished", done, len(self.items)))
+
+    def stop(self):
+        self.stop_event.set()
+        self.status.set("Stopping after current requests finish...")
+
+    def _poll(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "result":
+                    result = event[1]
+                    self.results.append(result)
+                    self.tree.insert("", END, values=(
+                        result["proxy"], result["exit_ip"], result["connectivity"],
+                        result["earnapp_status"], result["detail"], result["elapsed_s"],
+                    ), tags=(result["earnapp_status"],))
+                elif event[0] == "progress":
+                    self.status.set(f"Checked {event[1]}/{event[2]}...")
+                elif event[0] == "finished":
+                    self.running = False
+                    self.start_btn.config(state="normal")
+                    self.stop_btn.config(state="disabled")
+                    self.status.set(f"Finished: {len(self.results)} results received; {event[1]}/{event[2]} completed.")
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll)
+
+    def export_csv(self):
+        if not self.results:
+            messagebox.showinfo("No results", "There are no results to export.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=list(self.results[0].keys()))
+                writer.writeheader()
+                writer.writerows(self.results)
+            messagebox.showinfo("Exported", "CSV saved. Proxy credentials are masked.")
+        except OSError as exc:
+            messagebox.showerror("Export failed", str(exc))
+
+    def export_txt(self):
+        if not self.results:
+            messagebox.showinfo("No results", "There are no results to export.")
+            return
+        if not messagebox.askyesno("Sensitive data", "TXT export includes the original proxy list and may contain usernames/passwords. Continue?"):
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text files", "*.txt")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# Original proxy entries (may contain credentials)\\n")
+                f.write("\\n".join(item.raw for item in self.items))
+                f.write("\\n")
+            messagebox.showinfo("Exported", "Original proxy list saved. Keep this file private.")
+        except OSError as exc:
+            messagebox.showerror("Export failed", str(exc))
+
+
+def main():
+    root = Tk()
+    try:
+        ttk.Style().theme_use("clam")
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
