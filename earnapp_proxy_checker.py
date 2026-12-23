@@ -14,6 +14,8 @@ import csv
 import json
 import queue
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 import threading
 import time
 import urllib.error
@@ -27,7 +29,7 @@ from tkinter import ttk
 
 
 APP_TITLE = "EarnApp Proxy Checker"
-VERSION = "1.1"
+VERSION = "1.2"
 IPIFY_URL = "https://api.ipify.org?format=json"
 DEFAULT_EARNAPP_URL = "https://earnapp.com/api/v2/network/availability?ip={ip}"
 
@@ -163,6 +165,7 @@ class App:
         self.events: queue.Queue = queue.Queue()
         self.results: list[dict] = []
         self.items: list[ProxyItem] = []
+        self.paste_text = ""
         self.running = False
         self.stop_event = threading.Event()
 
@@ -230,28 +233,134 @@ class App:
         ).pack(side="right")
 
     def load_file(self):
-        path = filedialog.askopenfilename(filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        path = filedialog.askopenfilename(
+            filetypes=[
+                ("Supported proxy lists", "*.txt *.csv *.xlsx"),
+                ("Text files", "*.txt"),
+                ("CSV files", "*.csv"),
+                ("Excel workbooks", "*.xlsx"),
+                ("All files", "*.*"),
+            ]
+        )
         if not path:
             return
         try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                lines = f.readlines()
+            lower = path.lower()
+            if lower.endswith(".xlsx"):
+                lines = self._read_xlsx_proxy_values(path)
+            elif lower.endswith(".csv"):
+                lines = self._read_csv_proxy_values(path)
+            else:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    lines = f.read().splitlines()
             self.set_items(lines)
-        except OSError as exc:
-            messagebox.showerror("Open failed", str(exc))
+            self.status.set(f"Loaded {len(self.items)} proxies from {path.rsplit('/', 1)[-1]}.")
+        except Exception as exc:
+            messagebox.showerror("Import failed", str(exc))
+
+    def _read_csv_proxy_values(self, path):
+        values = []
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            sample = f.read(4096)
+            f.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+            except csv.Error:
+                dialect = csv.excel
+            for row in csv.reader(f, dialect):
+                for cell in row:
+                    value = str(cell).strip()
+                    if value and value.lower() not in ("proxy", "proxies", "address", "server"):
+                        values.append(value)
+        return values
+
+    def _read_xlsx_proxy_values(self, path):
+        """Read proxy cells from .xlsx without requiring third-party packages."""
+        ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+              "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+              "rel": "http://schemas.openxmlformats.org/package/2006/relationships"}
+        values = []
+        with zipfile.ZipFile(path, "r") as book:
+            shared = []
+            if "xl/sharedStrings.xml" in book.namelist():
+                root = ET.fromstring(book.read("xl/sharedStrings.xml"))
+                for item in root.findall("m:si", ns):
+                    shared.append("".join(t.text or "" for t in item.findall(".//m:t", ns)))
+            workbook = ET.fromstring(book.read("xl/workbook.xml"))
+            rels = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+            targets = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels.findall("rel:Relationship", ns)}
+            sheets = workbook.findall("m:sheets/m:sheet", ns)
+            for sheet in sheets:
+                rel_id = sheet.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+                target = targets.get(rel_id)
+                if not target:
+                    continue
+                sheet_path = target.lstrip("/")
+                if not sheet_path.startswith("xl/"):
+                    sheet_path = "xl/" + sheet_path
+                if sheet_path not in book.namelist():
+                    continue
+                root = ET.fromstring(book.read(sheet_path))
+                for cell in root.findall(".//m:sheetData/m:row/m:c", ns):
+                    value_node = cell.find("m:v", ns)
+                    if value_node is None:
+                        continue
+                    value = value_node.text or ""
+                    if cell.attrib.get("t") == "s":
+                        try:
+                            value = shared[int(value)]
+                        except (ValueError, IndexError):
+                            continue
+                    value = value.strip()
+                    if value and value.lower() not in ("proxy", "proxies", "address", "server"):
+                        values.append(value)
+        return values
 
     def paste_dialog(self):
         win = Toplevel(self.root)
         win.title("Paste proxy list")
-        win.geometry("650x420")
-        ttk.Label(win, text="One proxy per line. Supported: http://user:pass@host:port or host:port:user:pass").pack(anchor="w", padx=10, pady=8)
+        win.geometry("700x460")
+        win.transient(self.root)
+        ttk.Label(
+            win,
+            text="Paste one proxy per line. The text is retained when you close and reopen this window.",
+        ).pack(anchor="w", padx=10, pady=8)
         from tkinter import Text
-        box = Text(win, wrap="none")
-        box.pack(fill="both", expand=True, padx=10, pady=5)
-        def apply():
-            self.set_items(box.get("1.0", END).splitlines())
-            win.destroy()
-        ttk.Button(win, text="Use list", command=apply).pack(pady=8)
+        frame = ttk.Frame(win)
+        frame.pack(fill="both", expand=True, padx=10, pady=5)
+        box = Text(frame, wrap="none", undo=True)
+        scroll_y = ttk.Scrollbar(frame, orient="vertical", command=box.yview)
+        scroll_x = ttk.Scrollbar(frame, orient="horizontal", command=box.xview)
+        box.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        box.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        if self.paste_text:
+            box.insert("1.0", self.paste_text)
+
+        buttons = ttk.Frame(win)
+        buttons.pack(fill="x", padx=10, pady=8)
+
+        def save_text():
+            self.paste_text = box.get("1.0", END).strip()
+            if not self.paste_text:
+                messagebox.showwarning("Empty list", "Paste at least one proxy before saving.", parent=win)
+                return
+            self.set_items(self.paste_text.splitlines())
+            self.status.set(f"Saved paste buffer and loaded {len(self.items)} proxies.")
+            messagebox.showinfo("Saved", f"Paste buffer saved in this session. Loaded {len(self.items)} valid proxies.", parent=win)
+
+        def clear_text():
+            box.delete("1.0", END)
+            self.paste_text = ""
+            self.items = []
+            self.status.set("Paste buffer cleared.")
+        
+        ttk.Button(buttons, text="Save & load proxies", command=save_text).pack(side="left")
+        ttk.Button(buttons, text="Clear", command=clear_text).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Close", command=win.destroy).pack(side="right")
 
     def set_items(self, lines):
         items, errors = [], []
