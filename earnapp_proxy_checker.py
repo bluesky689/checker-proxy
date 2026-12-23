@@ -212,10 +212,19 @@ class App:
         ttk.Entry(controls, textvariable=self.endpoint).grid(row=1, column=1, columnspan=5, sticky="ew", pady=(8, 0))
         controls.columnconfigure(5, weight=1)
 
+        from tkinter import Text
+        paste_frame = ttk.LabelFrame(outer, text="Paste multiple proxies here (one per line)", padding=6)
+        paste_frame.pack(fill="x", pady=(0, 7))
+        self.proxy_text = Text(paste_frame, height=5, wrap="none", undo=True)
+        self.proxy_text.pack(fill="both", expand=True)
+        if self.paste_text:
+            self.proxy_text.insert("1.0", self.paste_text)
+
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(0, 8))
-        ttk.Button(actions, text="Load TXT", command=self.load_file).pack(side="left")
-        ttk.Button(actions, text="Paste list", command=self.paste_dialog).pack(side="left", padx=5)
+        ttk.Button(actions, text="Load pasted proxies", command=self.load_pasted).pack(side="left")
+        ttk.Button(actions, text="Import TXT / CSV / XLSX", command=self.load_file).pack(side="left", padx=5)
+        ttk.Button(actions, text="Clear", command=self.clear_all).pack(side="left")
         self.start_btn = ttk.Button(actions, text="Start check", command=self.start)
         self.start_btn.pack(side="left", padx=5)
         self.stop_btn = ttk.Button(actions, text="Stop", command=self.stop, state="disabled")
@@ -223,13 +232,14 @@ class App:
         ttk.Button(actions, text="Export CSV (masked)", command=self.export_csv).pack(side="right")
         ttk.Button(actions, text="Export TXT (credentials)", command=self.export_txt).pack(side="right", padx=5)
 
-        cols = ("proxy", "exit_ip", "connectivity", "earnapp_status", "detail", "elapsed_s")
+        cols = ("proxy", "exit_ip", "connectivity", "ping", "earnapp_status", "detail", "elapsed_s")
         self.tree = ttk.Treeview(outer, columns=cols, show="headings", height=18)
         headings = {
             "proxy": ("Proxy (credentials masked)", 260),
             "exit_ip": ("Exit IP", 130),
-            "connectivity": ("Connection", 95),
-            "earnapp_status": ("EarnApp", 100),
+            "connectivity": ("Connection", 90),
+            "ping": ("TCP ping", 90),
+            "earnapp_status": ("EarnApp", 90),
             "detail": ("Details", 300),
             "elapsed_s": ("Seconds", 75),
         }
@@ -246,8 +256,21 @@ class App:
         ttk.Label(bottom, textvariable=self.status).pack(side="left")
         ttk.Label(
             bottom,
-            text="Privacy: credentials are masked in the UI/CSV; only proxy requests and the exit IP lookup are made.",
+            text="TCP ping = time to connect to proxy host:port (not ICMP ping). Credentials are masked.",
         ).pack(side="right")
+
+    def load_pasted(self):
+        self.paste_text = self.proxy_text.get("1.0", END).strip()
+        self.set_items(self.paste_text.splitlines())
+
+    def clear_all(self):
+        self.proxy_text.delete("1.0", END)
+        self.paste_text = ""
+        self.items = []
+        self.results = []
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        self.status.set("Proxy list and results cleared.")
 
     def load_file(self):
         path = filedialog.askopenfilename(
@@ -434,7 +457,7 @@ class App:
                 except Exception as exc:
                     item = futures[future]
                     result = {"proxy": item.display, "exit_ip": "", "connectivity": "FAILED",
-                              "earnapp_status": "UNKNOWN", "detail": str(exc), "elapsed_s": 0}
+                              "ping": "", "ping_ms": None, "earnapp_status": "UNKNOWN", "detail": str(exc), "elapsed_s": 0}
                 self.events.put(("result", result))
                 done += 1
                 self.events.put(("progress", done, len(self.items)))
@@ -453,7 +476,7 @@ class App:
                     self.results.append(result)
                     self.tree.insert("", END, values=(
                         result["proxy"], result["exit_ip"], result["connectivity"],
-                        result["earnapp_status"], result["detail"], result["elapsed_s"],
+                        result.get("ping", ""), result["earnapp_status"], result["detail"], result["elapsed_s"],
                     ), tags=(result["earnapp_status"],))
                 elif event[0] == "progress":
                     self.status.set(f"Checked {event[1]}/{event[2]}...")
