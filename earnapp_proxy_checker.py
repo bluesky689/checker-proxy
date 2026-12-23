@@ -14,6 +14,7 @@ import csv
 import json
 import queue
 import re
+import socket
 import zipfile
 import xml.etree.ElementTree as ET
 import threading
@@ -29,7 +30,7 @@ from tkinter import ttk
 
 
 APP_TITLE = "EarnApp Proxy Checker"
-VERSION = "1.2"
+VERSION = "1.3"
 IPIFY_URL = "https://api.ipify.org?format=json"
 DEFAULT_EARNAPP_URL = "https://earnapp.com/api/v2/network/availability?ip={ip}"
 
@@ -132,8 +133,20 @@ def earnapp_ip_status(ip: str, endpoint_template: str, timeout: int) -> tuple[st
         return "UNKNOWN", f"EarnApp lookup unavailable: {type(exc).__name__}"
 
 
+def proxy_tcp_ping(item: ProxyItem, timeout: int) -> tuple[str, float | None]:
+    """Measure TCP connect latency to proxy host:port, not ICMP ping."""
+    parsed = urllib.parse.urlsplit(item.url)
+    started = time.monotonic()
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=timeout):
+            return "OK", round((time.monotonic() - started) * 1000, 1)
+    except Exception as exc:
+        return f"FAILED: {type(exc).__name__}", None
+
+
 def check_one(item: ProxyItem, timeout: int, endpoint: str) -> dict:
     started = time.monotonic()
+    ping_status, ping_ms = proxy_tcp_ping(item, timeout)
     try:
         ip = get_exit_ip(item.url, timeout)
         status, detail = earnapp_ip_status(ip, endpoint, timeout)
@@ -141,6 +154,8 @@ def check_one(item: ProxyItem, timeout: int, endpoint: str) -> dict:
             "proxy": item.display,
             "exit_ip": ip,
             "connectivity": "OK",
+            "ping": f"{ping_ms} ms" if ping_ms is not None else ping_status,
+            "ping_ms": ping_ms,
             "earnapp_status": status,
             "detail": detail,
             "elapsed_s": round(time.monotonic() - started, 2),
@@ -150,6 +165,8 @@ def check_one(item: ProxyItem, timeout: int, endpoint: str) -> dict:
             "proxy": item.display,
             "exit_ip": "",
             "connectivity": "FAILED",
+            "ping": f"{ping_ms} ms" if ping_ms is not None else ping_status,
+            "ping_ms": ping_ms,
             "earnapp_status": "UNKNOWN",
             "detail": f"{type(exc).__name__}: {str(exc)[:180]}",
             "elapsed_s": round(time.monotonic() - started, 2),
@@ -170,7 +187,7 @@ class App:
         self.stop_event = threading.Event()
 
         self.timeout = IntVar(value=12)
-        self.workers = IntVar(value=30)
+        self.workers = IntVar(value=100)
         self.endpoint = StringVar(value=DEFAULT_EARNAPP_URL)
         self.status = StringVar(value="Ready")
         self._build()
@@ -190,7 +207,7 @@ class App:
         ttk.Label(controls, text="Timeout (s)").grid(row=0, column=0, sticky="w")
         ttk.Spinbox(controls, from_=3, to=120, width=6, textvariable=self.timeout).grid(row=0, column=1, padx=(5, 15))
         ttk.Label(controls, text="Threads").grid(row=0, column=2, sticky="w")
-        ttk.Spinbox(controls, from_=1, to=200, width=6, textvariable=self.workers).grid(row=0, column=3, padx=(5, 15))
+        ttk.Spinbox(controls, from_=1, to=1000, width=6, textvariable=self.workers).grid(row=0, column=3, padx=(5, 15))
         ttk.Label(controls, text="EarnApp IP endpoint").grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(controls, textvariable=self.endpoint).grid(row=1, column=1, columnspan=5, sticky="ew", pady=(8, 0))
         controls.columnconfigure(5, weight=1)
@@ -391,7 +408,7 @@ class App:
             return
         try:
             timeout = max(3, min(120, int(self.timeout.get())))
-            workers = max(1, min(200, int(self.workers.get())))
+            workers = max(1, min(1000, int(self.workers.get())))
         except Exception:
             messagebox.showerror("Invalid settings", "Timeout and threads must be whole numbers.")
             return
